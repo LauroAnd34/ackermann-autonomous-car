@@ -57,8 +57,6 @@ const DEFAULT_CONTROLLER_CODE = `function control(input, api) {
     steer = input.maneuver.steerBias;
   } else if (input.crossBarrierAhead?.distance < 34 && !input.sign) {
     steer = 0;
-  } else if (input.laneSafetyFault) {
-    steer = 0.28;
   } else if (input.rightLineOffsetPx !== null) {
     steer = (input.rightLineOffsetPx - desiredRightLine) / (cityMode ? 96 : 76) + input.rightLineSlope * (cityMode ? 0.62 : 1.05);
     if (cityMode && input.confidence > 0.42 && Number.isFinite(input.headingDeg)) {
@@ -67,6 +65,14 @@ const DEFAULT_CONTROLLER_CODE = `function control(input, api) {
       steer += roadHeadingError / 42;
       if (roadHeadingError < -6) steer = Math.min(steer, roadHeadingError / 52);
       if (roadHeadingError > 6) steer = Math.max(steer, roadHeadingError / 52);
+    }
+    if (input.laneSafetyFault) {
+      // Soma, não substitui: um erro grande de faixa precisa de mais corretivo (e a
+      // magnitude cai conforme o carro corrige), mas o ajuste de heading acima
+      // continua vivo. Sem isso, o carro fica "surdo" ao heading enquanto o erro de
+      // faixa persistir, e pode circular um quarteirão inteiro sem nunca ouvir o
+      // freio que o traria de volta para uma direção cardinal.
+      steer += api.clamp(0.12 + input.laneSafetyFault.error / 160, 0.12, 0.4);
     }
   } else {
     steer = input.lastSteer * 0.97 || input.searchSteer;
@@ -85,7 +91,11 @@ const DEFAULT_CONTROLLER_CODE = `function control(input, api) {
     steer -= 0.22;
   }
   if (input.wrongLaneFault) {
-    steer += 0.14;
+    // Correção proporcional (não um valor fixo pequeno): precisa ter força de sobra
+    // para vencer o ajuste de heading acima quando a tracejada já está do lado errado
+    // da câmera, mas continua sendo somada (não substitui o steer), para que o próprio
+    // ajuste de heading ainda funcione como freio natural e evite girar em excesso.
+    steer += api.clamp(input.wrongLaneFault.dash / 40, 0.15, 0.5);
   }
 
   const hasLine = input.rightLineOffsetPx !== null;
@@ -308,7 +318,15 @@ function perceiveRightLine() {
   const c = state.car;
   const { forward, right } = localFrame();
   const scanDistances = [18, 30, 44, 62, 84, 110, 140, 174];
-  const expectedRight = clamp(state.lastInput?.rightLineOffsetPx ?? 42, 24, 112);
+  const trackedRight = state.lastInput?.rightLineOffsetPx ?? 42;
+  // Durante a curva em si, a linha certa pode legitimamente ficar bem larga (raio
+  // grande), então deixamos o rastreador seguir livre. Fora da curva (reto ou logo
+  // depois de virar), ele é puxado de volta para a faixa nominal e com teto mais
+  // apertado — sem isso, ruído pode empurrar o "esperado" cada vez mais para fora
+  // até ele grudar na pista externa (o laço que contorna a cidade) em vez da rua certa.
+  const expectedRight = state.maneuver
+    ? clamp(trackedRight, 24, 112)
+    : clamp(trackedRight * 0.7 + 42 * 0.3, 24, 90);
   const usableRight = [];
   const usableLeft = [];
   const usableDashed = [];
@@ -530,6 +548,12 @@ function currentManeuverInput() {
   if (state.stopUntil > state.time) {
     return { stop: true, active: false, remaining: Number((state.stopUntil - state.time).toFixed(2)) };
   }
+  if (state.headingHold && state.lastInput && (state.lastInput.wrongLaneFault || state.lastInput.laneSafetyFault)) {
+    // A câmera já enxerga um problema real de faixa (contramão ou fora da faixa direita).
+    // Isso não pode ficar escondido atrás do reposicionamento cego pós-curva: encerra o
+    // heading-hold agora e devolve o comando para o controlador guiado por percepção.
+    state.headingHold = null;
+  }
   if (state.headingHold && state.time <= state.headingHold.until) {
     const error = normalizeRad(state.headingHold.heading - state.car.heading);
     const lockFrame = frameFromHeading(state.headingHold.heading);
@@ -576,7 +600,10 @@ function currentManeuverInput() {
       state.headingHold = {
         heading: state.maneuver.targetHeading,
         desiredLateral,
-        until: state.time + 24
+        // Curto de propósito: só o suficiente para sair do cruzamento apontado certo.
+        // Depois disso (ou antes, se a câmera detectar contramão/fora da faixa),
+        // quem dirige é o controlador guiado por percepção, não dead-reckoning.
+        until: state.time + 3.5
       };
       state.maneuver = null;
       return currentManeuverInput();
@@ -616,8 +643,6 @@ function builtInRightLineController(input, api) {
     steer = input.maneuver.steerBias;
   } else if (input.crossBarrierAhead?.distance < 34 && !input.sign) {
     steer = 0;
-  } else if (input.laneSafetyFault) {
-    steer = 0.28;
   } else if (input.rightLineOffsetPx !== null) {
     steer = (input.rightLineOffsetPx - desiredRightLine) / (cityMode ? 96 : 76) + input.rightLineSlope * (cityMode ? 0.62 : 1.05);
     if (cityMode && input.confidence > 0.42 && Number.isFinite(input.headingDeg)) {
@@ -627,6 +652,12 @@ function builtInRightLineController(input, api) {
       if (roadHeadingError < -6) steer = Math.min(steer, roadHeadingError / 52);
       if (roadHeadingError > 6) steer = Math.max(steer, roadHeadingError / 52);
     }
+    if (input.laneSafetyFault) {
+      // Soma, não substitui: o ajuste de heading acima continua vivo, senão o carro
+      // fica surdo a ele enquanto o erro de faixa persistir e pode circular um
+      // quarteirão inteiro sem nunca ouvir o freio que o traria de volta ao rumo certo.
+      steer += api.clamp(0.12 + input.laneSafetyFault.error / 160, 0.12, 0.4);
+    }
   } else {
     steer = input.lastSteer * 0.97 || input.searchSteer;
   }
@@ -634,7 +665,12 @@ function builtInRightLineController(input, api) {
   if (input.rightLineOffsetPx !== null && input.centerDashedOffsetPx === null && input.rightLineOffsetPx > 78) steer += 0.16;
   if (input.rightLineOffsetPx !== null && input.centerDashedOffsetPx === null && input.rightLineOffsetPx > 98) steer += 0.26;
   if (input.rightLineOffsetPx !== null && input.rightLineOffsetPx < 36) steer -= 0.22;
-  if (input.wrongLaneFault) steer += 0.14;
+  if (input.wrongLaneFault) {
+    // Correção proporcional somada (não substitui o steer): precisa ter força de
+    // sobra para vencer o ajuste de heading acima, mas o ajuste de heading continua
+    // ativo como freio natural, evitando que o carro passe do ponto e gire em excesso.
+    steer += api.clamp(input.wrongLaneFault.dash / 40, 0.15, 0.5);
+  }
   const hasLine = input.rightLineOffsetPx !== null;
   if (!hasLine) steer = input.lastSteer * 0.97 || input.searchSteer;
   const stopForSign = input.maneuver?.stop;
